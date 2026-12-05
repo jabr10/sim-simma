@@ -1,0 +1,64 @@
+# GitHub turns scheduled workflows off after 60 days without repository
+# activity. Runs of this pipeline do not count, and calling the enable API
+# restarts that clock without creating a commit.
+#
+# This only helps while the workflow is still enabled. Once GitHub has
+# switched it off, this file cannot run until someone enables it again.
+name: keepalive
+
+on:
+  schedule:
+    # Monday 08:20 UTC, clear of the data-pipeline crons. Weekly is enough:
+    # the inactivity window is 60 days, and a missed Monday still leaves
+    # several more runs inside it.
+    - cron: "20 8 * * 1"
+  workflow_dispatch:
+  # Reset the clock as soon as this file lands, instead of waiting for Monday.
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/keepalive.yml
+
+permissions:
+  actions: write
+
+jobs:
+  keepalive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Re-enable scheduled workflows
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          # data-pipeline.yml is workflow 361822123. A manual disable is left
+          # alone; inactivity disables are turned back on.
+          enable_workflow() {
+            wf="$1"
+            state="$(gh api "repos/${REPO}/actions/workflows/${wf}" --jq .state)"
+            echo "${wf}: ${state}"
+            case "${state}" in
+              active|disabled_inactivity)
+                gh api --method PUT "repos/${REPO}/actions/workflows/${wf}/enable" >/dev/null
+                state="$(gh api "repos/${REPO}/actions/workflows/${wf}" --jq .state)"
+                echo "${wf}: ${state}" | tee -a "${GITHUB_STEP_SUMMARY}"
+                if [ "${state}" != "active" ]; then
+                  echo "::error::${wf} is ${state} after enable"
+                  return 1
+                fi
+                ;;
+              disabled_manually)
+                echo "${wf} was disabled manually; leaving it off." | tee -a "${GITHUB_STEP_SUMMARY}"
+                ;;
+              *)
+                echo "::error::${wf} is in unexpected state ${state}"
+                return 1
+                ;;
+            esac
+          }
+
+          enable_workflow keepalive.yml
+          enable_workflow data-pipeline.yml
